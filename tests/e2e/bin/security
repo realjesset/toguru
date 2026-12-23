@@ -23,6 +23,11 @@ class ExitError extends Error {
   }
 }
 
+/** Real `security -w` prints a value with anything but printable ASCII as hex. */
+function printed(value) {
+  return /^[\x20-\x7e]*$/.test(value) ? value : Buffer.from(value, "utf8").toString("hex");
+}
+
 function load() {
   try {
     return JSON.parse(fs.readFileSync(KEYCHAIN, "utf8"));
@@ -77,13 +82,16 @@ function key(opts) {
 /** Execute one command; returns stdout text or throws ExitError. */
 function execute(argv) {
   const [command, ...rest] = argv;
+  if (process.env.FAKE_KEYCHAIN_LOCKED === "1") {
+    throw new ExitError(36, "security: SecKeychainSearchCopyNext: User interaction is not allowed.\n");
+  }
   switch (command) {
     case "find-generic-password": {
       const opts = parse(rest, command);
       const k = key(opts);
       const data = load();
       if (!Object.prototype.hasOwnProperty.call(data, k)) throw new ExitError(44, NOT_FOUND);
-      if (opts.flags.has("-w")) return `${data[k]}\n`;
+      if (opts.flags.has("-w")) return `${printed(data[k])}\n`;
       return (
         `keychain: "${KEYCHAIN}"\nversion: 512\nclass: "genp"\nattributes:\n` +
         `    "acct"<blob>="${opts.a}"\n    "svce"<blob>="${opts.s}"\n`
