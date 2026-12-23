@@ -1,73 +1,19 @@
 {
   "name": "toguru-cli",
-  "version": "0.1.6",
-  "description": "toguru — one CLI to swap between multiple Claude Code (Anthropic), Codex (OpenAI) and other CLI accounts.",
-  "keywords": [
-    "toguru",
-    "toggle",
-    "cli",
-    "claude",
-    "claude-code",
-    "anthropic",
-    "codex",
-    "openai",
-    "account",
-    "switch",
-    "auth",
-    "bun"
-  ],
+  "version": "0.2.0",
+  "private": true,
+  "description": "Development tooling for toguru. The published npm packages are built by npm/pack.mjs.",
   "license": "MIT",
-  "author": "realjesset <realjesset@users.noreply.github.com>",
-  "homepage": "https://github.com/realjesset/toguru#readme",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/realjesset/toguru.git"
-  },
-  "bugs": {
-    "url": "https://github.com/realjesset/toguru/issues"
-  },
-  "publishConfig": {
-    "access": "public"
-  },
   "type": "module",
-  "bin": {
-    "toguru": "dist/cli.js",
-    "tg": "dist/cli.js"
-  },
-  "main": "dist/index.js",
-  "module": "dist/index.js",
-  "types": "dist/index.d.ts",
-  "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
-    }
-  },
-  "files": [
-    "dist",
-    "README.md",
-    "LICENSE"
-  ],
-  "engines": {
-    "node": "^22.13.0 || >=23.5.0"
-  },
   "scripts": {
-    "dev": "bun run src/cli.ts",
-    "build": "tsup",
+    "build": "cargo build --release",
     "typecheck": "tsc --noEmit",
-    "test": "bun test",
-    "start": "node dist/cli.js",
-    "prepublishOnly": "bun run build"
-  },
-  "dependencies": {
-    "@inquirer/prompts": "^8.5.2",
-    "commander": "^15.0.0",
-    "picocolors": "^1.1.1"
+    "check": "cargo fmt --check && cargo clippy --all-targets -- -D warnings && tsc --noEmit",
+    "test": "cargo test && cargo build && bun test tests/e2e"
   },
   "devDependencies": {
     "@types/node": "^22.10.5",
     "bun-types": "^1.1.42",
-    "tsup": "^8.3.5",
     "typescript": "^5.7.2"
   }
 }

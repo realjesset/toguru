@@ -12,6 +12,7 @@ import {
   cleanupSandboxes,
   emailOf,
   hasKeyDeep,
+  isMac,
   type ProviderId,
   providerEntry,
   type RunResult,
@@ -378,5 +379,109 @@ describe("tg e2e", () => {
     ok(await sb.run(["switch", "codex", "a@x.com"]));
     expect(sb.active("codex")).toBe("work");
     expect(sb.liveEmail("codex")).toBe("a@x.com");
+  });
+
+  test("23. a switch that can't update the identity leaves the live login as it was", async () => {
+    const sb = new Sandbox();
+    await saveAs(sb, "claude", "a@x.com");
+    await saveAs(sb, "claude", "b@x.com");
+    const live = sb.liveClaudePayload();
+    const config = fs.readFileSync(sb.claudeConfigFile, "utf8");
+
+    // Readable, but its directory refuses the replacement: fails after the tokens were written.
+    const locked = sb.p("locked");
+    fs.mkdirSync(locked);
+    fs.renameSync(sb.claudeConfigFile, path.join(locked, "claude.json"));
+    fs.symlinkSync(path.join(locked, "claude.json"), sb.claudeConfigFile);
+    fs.chmodSync(locked, 0o555);
+    const failed = await sb.run(["switch", "claude", "a@x.com"]);
+    fs.chmodSync(locked, 0o755);
+
+    expect(failed.code).toBe(1);
+    expect(sb.liveClaudePayload()).toEqual(live!);
+    expect(fs.readFileSync(sb.claudeConfigFile, "utf8")).toBe(config);
+    expect(sb.active("claude")).toBe("b@x.com");
+  });
+
+  test("24. a switch waits for Claude Code's own token refresh and captures its result", async () => {
+    const sb = new Sandbox();
+    await saveAs(sb, "claude", "a@x.com");
+    await saveAs(sb, "claude", "b@x.com");
+    fs.mkdirSync(sb.p(".claude"), { recursive: true });
+    const lock = sb.p(".claude", ".oauth_refresh.lock");
+    fs.mkdirSync(lock);
+
+    // tg takes the vault lock, then waits for Claude Code's.
+    const waiting = Promise.withResolvers<void>();
+    const watcher = fs.watch(sb.toguruHome, (_event, file) => {
+      if (file === "store.lock") waiting.resolve();
+    });
+    const switching = sb.run(["switch", "claude", "a@x.com"]);
+    await waiting.promise;
+    watcher.close();
+    expect(sb.liveEmail("claude")).toBe("b@x.com");
+    sb.rotateLive("claude");
+    const rotated = sb.liveTokens("claude");
+    fs.rmdirSync(lock);
+
+    ok(await switching);
+    expect(sb.savedTokens("claude", "b@x.com")).toEqual(rotated!);
+    expect(sb.liveEmail("claude")).toBe("a@x.com");
+    expect(fs.readdirSync(sb.p(".claude")).filter((name) => name.endsWith(".lock"))).toEqual([]);
+  });
+
+  test.if(isMac)("25. a locked Keychain is an error, not an empty one", async () => {
+    const sb = new Sandbox();
+    await saveAs(sb, "claude", "a@x.com");
+    await saveAs(sb, "claude", "b@x.com");
+    sb.writeLiveClaudePayload({ ...sb.liveClaudePayload(), mcpOAuth: { srv: { token: "KEEP" } } });
+    const live = sb.liveClaudePayload();
+    const vault = fs.readFileSync(sb.vaultFile, "utf8");
+
+    const r = await sb.run(["switch", "claude", "a@x.com"], { env: { FAKE_KEYCHAIN_LOCKED: "1" } });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("unlock-keychain");
+    expect(sb.liveClaudePayload()).toEqual(live!);
+    expect(fs.readFileSync(sb.vaultFile, "utf8")).toBe(vault);
+  });
+
+  test("26. a switch killed between tokens and identity never misfiles the tokens", async () => {
+    const sb = new Sandbox();
+    await saveAs(sb, "claude", "a@x.com");
+    const identityA = sb.readClaudeConfig()?.oauthAccount;
+    await saveAs(sb, "claude", "b@x.com");
+    const [a, b] = [sb.savedTokens("claude", "a@x.com"), sb.savedTokens("claude", "b@x.com")];
+    // What a kill in the middle of switching a → b leaves: b's tokens, a's identity.
+    sb.writeClaudeConfig({ ...sb.readClaudeConfig(), oauthAccount: identityA });
+
+    ok(await sb.run(["sync"]));
+    // Saving it, or losing track of whose tokens they are, would misfile them.
+    expect((await sb.run(["add", "claude"])).code).toBe(1);
+    expect((await sb.run(["home", "claude", "b@x.com"])).code).toBe(1);
+    expect((await sb.run(["remove", "claude", "b@x.com", "--yes"])).code).toBe(1);
+    expect(providerEntry(await sb.json(["status"]), "claude")).toMatchObject({ interruptedSwitch: "b@x.com", live: { saved: false } });
+    expect(sb.savedTokens("claude", "a@x.com")).toEqual(a!);
+    ok(await sb.run(["switch", "claude", "b@x.com"]));
+    expect(sb.liveEmail("claude")).toBe("b@x.com");
+    expect(sb.savedTokens("claude", "a@x.com")).toEqual(a!);
+    expect(sb.savedTokens("claude", "b@x.com")).toEqual(b!);
+  });
+
+  test("27. auth warns before replacing a live login that isn't saved", async () => {
+    const sb = new Sandbox();
+    sb.fakeLogin("claude", "unsaved@x.com");
+    const r = ok(await tgAuth(sb, "claude", "a@x.com"));
+    expect(r.stderr).toContain("unsaved@x.com");
+    expect(sb.liveEmail("claude")).toBe("a@x.com");
+  });
+
+  test("28. non-ASCII MCP server names survive a switch", async () => {
+    const sb = new Sandbox();
+    await saveAs(sb, "claude", "a@x.com");
+    await saveAs(sb, "claude", "b@x.com");
+    sb.writeLiveClaudePayload({ ...sb.liveClaudePayload(), mcpOAuth: { "café ✿": { token: "KEEP" } } });
+    ok(await sb.run(["switch", "claude", "a@x.com"]));
+    expect(sb.liveEmail("claude")).toBe("a@x.com");
+    expect(sb.liveClaudePayload()?.mcpOAuth).toEqual({ "café ✿": { token: "KEEP" } });
   });
 });

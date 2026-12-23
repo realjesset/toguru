@@ -12,6 +12,8 @@ import path from "node:path";
 
 export const REPO = path.resolve(import.meta.dir, "../..");
 export const BIN_DIR = path.join(REPO, "tests/e2e/bin");
+/** The binary under test: `cargo build`'s, or `$TG_BIN`. */
+const TG = path.resolve(process.env.TG_BIN ?? path.join(REPO, "target/debug", process.platform === "win32" ? "tg.exe" : "tg"));
 export const isMac = process.platform === "darwin";
 export const KEYCHAIN_SERVICE = "Claude Code-credentials";
 /** Keychain account Claude Code (and so toguru) uses: $USER, which the sandbox pins to this. */
@@ -275,19 +277,12 @@ export class Sandbox {
     return this.p(".codex", "auth.json");
   }
 
-  /**
-   * Run `tg` (bun src/cli.ts, or node dist/cli.js with E2E_DIST=1).
-   * stdin is a pipe, never a TTY.
-   */
+  /** Run `tg`. stdin is a pipe, never a TTY. */
   run(args: string[], opts: RunOptions = {}): Promise<RunResult> {
     const env = this.mergedEnv(opts.env);
     const timeoutMs = opts.timeoutMs ?? 15_000;
-    const [cmd, entry] =
-      process.env.E2E_DIST === "1"
-        ? ["node", path.join(REPO, "dist/cli.js")]
-        : [process.execPath, path.join(REPO, "src/cli.ts")];
     const { promise, resolve, reject } = Promise.withResolvers<RunResult>();
-    const child = spawn(cmd, [entry, ...args], { cwd: this.root, env, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(TG, args, { cwd: this.root, env, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     let timedOut = false;
