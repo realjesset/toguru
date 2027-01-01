@@ -53,6 +53,8 @@ describe("account homes", () => {
     const ran = await sb.run(["run", "codex", "a@x.com", "print-home", "3"]);
     expect(ran.code).toBe(3);
     expect(ran.stdout.trim()).toBe(home!);
+    // A `--` before the CLI's own arguments is tg's, not the CLI's.
+    expect((await sb.run(["run", "codex", "a@x.com", "--", "print-home", "4"])).code).toBe(4);
 
     // `tg env` prints the same pointer for eval.
     const env = ok(await sb.run(["env", "codex", "a@x.com", "--shell", "posix"]));
@@ -91,6 +93,65 @@ describe("account homes", () => {
     expect(tokenPair("codex", homeAuth(home!))).toEqual(sb.savedTokens("codex", "side")!);
     expect(sb.liveTokens("codex")).toEqual(liveBefore!);
     expect(sb.active("codex")).toBe("a@x.com");
+  });
+
+  test("a new home never reuses a renamed profile's directory, even when its login fails", async () => {
+    const sb = new Sandbox();
+    ok(await sb.run(["claude", "auth", "work", "--home"], { env: { FAKE_LOGIN_AS: "old@x.com" } }));
+    const home = sb.account("claude", "work")?.home;
+    ok(await sb.run(["rename", "claude", "work", "job"]));
+    const saved = sb.savedTokens("claude", "job");
+
+    const failed = await sb.run(["claude", "auth", "work", "--home"], { env: { FAKE_LOGIN_FAIL: "1" } });
+    expect(failed.code).toBe(1);
+    expect(fs.existsSync(path.join(home!, ".claude.json"))).toBe(true);
+
+    ok(await sb.run(["claude", "auth", "work", "--home"], { env: { FAKE_LOGIN_AS: "new@x.com" } }));
+    expect(sb.account("claude", "work")?.home).not.toBe(home!);
+    ok(await sb.run(["sync"]));
+    expect(sb.savedTokens("claude", "job")).toEqual(saved!);
+  });
+
+  test("a shell pointed at a home can't switch that home to another account", async () => {
+    const sb = new Sandbox();
+    await saveCodex(sb, "main@x.com");
+    ok(await sb.run(["codex", "auth", "side", "--home"], { env: { FAKE_LOGIN_AS: "side@x.com" } }));
+    const home = sb.account("codex", "side")?.home;
+    const before = homeAuth(home!);
+
+    const env = { CODEX_HOME: home! };
+    const refused = await sb.run(["switch", "codex", "main@x.com"], { env });
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain("CODEX_HOME");
+    expect((await sb.run(["keeper", "start"], { env })).code).toBe(1);
+    expect(homeAuth(home!)).toEqual(before);
+  });
+
+  test("leaving a home keeps its newest tokens even when the home lost its identity", async () => {
+    const sb = new Sandbox();
+    ok(await sb.run(["claude", "auth", "work", "--home"], { env: { FAKE_LOGIN_AS: "work@x.com" } }));
+    const home = sb.account("claude", "work")!.home!;
+    // The CLI refreshed in the home, and its config was moved aside.
+    const refreshed = await sb.run(["claude", "auth", "work"], { env: { FAKE_LOGIN_AS: "work@x.com" } });
+    ok(refreshed);
+    const vault = sb.readVault()!;
+    const newest = sb.savedTokens("claude", "work");
+    vault.providers.claude!.accounts.work!.credential.credentials!.claudeAiOauth!.refreshToken = "rotated-away";
+    sb.writeVault(vault);
+    fs.rmSync(path.join(home, ".claude.json"));
+
+    ok(await sb.run(["home", "claude", "work", "--leave"]));
+    expect(sb.savedTokens("claude", "work")).toEqual(newest!);
+    expect(fs.existsSync(home)).toBe(false);
+  });
+
+  test("re-authenticating by email reaches the profile's home, not the default slot", async () => {
+    const sb = new Sandbox();
+    await saveCodex(sb, "main@x.com");
+    ok(await sb.run(["codex", "auth", "side", "--home"], { env: { FAKE_LOGIN_AS: "side@x.com" } }));
+    ok(await sb.run(["codex", "auth", "side@x.com"], { env: { FAKE_LOGIN_AS: "side@x.com" } }));
+    expect(sb.accountNames("codex")).toEqual(["main@x.com", "side"]);
+    expect(sb.liveEmail("codex")).toBe("main@x.com");
   });
 
   test("a Claude home gets its own keychain item / credentials file and identity", async () => {

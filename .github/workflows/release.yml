@@ -1,6 +1,7 @@
 name: release
 
-# Every push to main: test, bump the patch version, tag, and publish to npm.
+# Every push to main: test, build for every platform, tag, publish to npm.
+# Releases the version in package.json, or the next patch if that one is out.
 on:
   push:
     branches: [main]
@@ -11,58 +12,111 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write # needed to push the version-bump commit and tag
+  contents: write # needed to push the version commit and tag
 
 jobs:
-  release:
-    runs-on: ubuntu-latest
-    # Skip the bot's own version-bump commit. (Pushes made with GITHUB_TOKEN
-    # also don't retrigger workflows — this is a second line of defence.)
+  # Skip the bot's own version commit. (Pushes made with GITHUB_TOKEN also
+  # don't retrigger workflows; this is a second line of defence.)
+  test:
     if: ${{ !contains(github.event.head_commit.message, '[skip ci]') }}
+    uses: ./.github/workflows/ci.yml
+
+  version:
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.next.outputs.version }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - id: next
+        run: echo "version=$(node npm/version.mjs next)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+          # musl: one static binary for every distribution.
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+          - { target: aarch64-pc-windows-msvc, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - run: node npm/version.mjs set ${{ needs.version.outputs.version }}
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - run: |
+          mkdir -p "artifacts/${{ matrix.target }}"
+          cp target/${{ matrix.target }}/release/tg${{ runner.os == 'Windows' && '.exe' || '' }} "artifacts/${{ matrix.target }}/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: artifacts/${{ matrix.target }}
+          if-no-files-found: error
+
+  publish:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
 
       # setup-node writes an .npmrc wired to NODE_AUTH_TOKEN, used by npm publish.
-      - name: Setup Node
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Typecheck
-        run: bun run typecheck
-
-      - name: Test
-        run: bun test
-
-      - name: Build
-        run: bun run build
-
-      - name: Configure git author
+      - name: Pack
         run: |
+          node npm/version.mjs set ${{ needs.version.outputs.version }}
+          node npm/pack.mjs artifacts
+
+      # Tagging first claims the version, so no other commit can publish under
+      # it. If publishing then fails, rerun the failed job: it skips what's done.
+      - name: Commit version and tag
+        run: |
+          tag="v${{ needs.version.outputs.version }}"
+          if git ls-remote --exit-code origin "refs/tags/$tag" > /dev/null; then
+            echo "$tag exists already: this is a rerun"
+            exit 0
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git diff --quiet || git commit -am "chore(release): $tag [skip ci]"
+          git tag -a "$tag" -m "$tag"
+          git push origin "refs/tags/$tag"
+          # main may have moved during the build. The tag is what counts: the
+          # next release looks for the first version without one.
+          git push origin HEAD:main || echo "::warning::main moved on; $tag isn't in package.json"
 
-      - name: Bump patch version
-        run: |
-          npm version patch -m "chore(release): v%s [skip ci]"
-
-      - name: Push commit and tag
-        run: git push --follow-tags origin HEAD:main
-
+      # The platform packages first: toguru-cli depends on them.
       - name: Publish to npm
-        run: npm publish
+        run: |
+          version="${{ needs.version.outputs.version }}"
+          # A late rerun must not turn npm's "latest" back to an older version.
+          newest="$(printf '%s\n' "$version" "$(npm view toguru-cli version)" | sort -V | tail -1)"
+          channel="$([ "$newest" = "$version" ] && echo latest || echo previous)"
+          for package in npm/out/toguru-cli-*/ npm/out/toguru-cli/; do
+            name="$(basename "$package")"
+            if npm view "$name@$version" version 2> /dev/null | grep -q .; then
+              echo "$name is published already"
+              continue
+            fi
+            npm publish "./$package" --access public --tag "$channel"
+          done
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

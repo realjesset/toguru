@@ -9,7 +9,9 @@ toggle between accounts.
 
 Tired of logging out and back in to switch between your personal and work
 Claude/Codex subscriptions? `tg` saves each signed-in session and lets you flip
-between them in a second — from a single tool, on macOS, Linux, and Windows.
+between them in a blink — from a single tool, on macOS, Linux, and Windows.
+It's one small native binary, written in Rust: nothing to warm up, nothing
+running unless you ask for it.
 
 It is a thin, safe layer over the credentials your existing CLIs already write:
 
@@ -27,11 +29,13 @@ Saved accounts live in `~/.toguru/store.json` (override with
 ## Install
 
 ```bash
-# with bun
-bun add -g toguru-cli
-
-# or npm / pnpm
 npm install -g toguru-cli
+
+# or with bun (--trust lets it start without going through Node)
+bun add -g --trust toguru-cli
+
+# or from source
+cargo install --git https://github.com/realjesset/toguru
 ```
 
 The command is **`tg`** (with `toguru` as a longer-form alias — they're
@@ -42,12 +46,13 @@ anything already on your `PATH`.
 
 That's the whole thing — run `tg` with **no arguments** and you drop straight
 into the interactive hub: every saved account across Claude and Codex, arrow-key
-to one to switch / re-authenticate / rename / remove, or log in to a new one.
+to one (or type the start of its name) to switch / re-authenticate / rename /
+remove, or log in to a new one.
 
 ```
 $ tg
 
-❀ toguru v0.1.x
+❀ toguru v0.2.x
   ↳ account switcher for Claude, Codex & more
   ○ keeper is off — tg keeper start
 
@@ -148,7 +153,7 @@ name). The same email in two Claude orgs becomes `you@example.com` and
 | `tg export [provider]` | Export accounts as JSON |
 | `tg import <file>` | Import accounts from a JSON export |
 | `tg home [provider] [name]` | Give a profile its own config dir (`--login` to start one with a fresh login, `--leave` to bring it back) |
-| `tg run <provider> <name> [args…]` | Run the CLI as a profile that lives in its own home (`tg run claude work -- --resume`) |
+| `tg run <provider> <name> [args…]` | Run the CLI as a profile that lives in its own home (`tg run claude work --resume`) |
 | `tg env <provider> <name>` | Print shell lines pointing this shell at a profile's home: `eval "$(tg env claude work)"` |
 | `tg keeper start\|stop\|status\|run` | The background watcher — see below |
 | `tg providers` | List providers, including ones you declared (`tg providers init <id>` to start one) |
@@ -177,7 +182,9 @@ tg update --check  # just tell me if there's a newer version
 
 `update` figures out whether toguru was installed with npm, bun, pnpm or yarn
 (from where the binary lives) and runs the matching global install. From a source
-checkout or `npx`, it prints the manual command instead.
+checkout, `cargo install` or `npx`, it prints the manual command instead. The
+version check goes through `curl`. Windows can't replace a program while it
+runs, so there `tg update` prints the command for you to run.
 
 ### Examples
 
@@ -201,13 +208,15 @@ tg import backup.json
   a copy under a name you choose. Your live session is left untouched.
 - **`switch`** writes a saved credential back into the provider's live location,
   making that account active. On macOS, Claude credentials round-trip through
-  the Keychain (fed to `security` on stdin, never in the process list);
+  the Keychain the way Claude Code itself does it, through `security`;
   everywhere else they are plain files. For Claude, toguru also restores the
   signed-in identity (`oauthAccount` in `~/.claude.json`) so the displayed
   account, email and org match the active tokens. Only the account's own tokens
   are swapped: machine-wide entries in the same Keychain item (MCP server
   logins) stay as they are. Symlinked config files (dotfile managers) are
-  written through, not replaced.
+  written through, not replaced. If anything fails halfway, the previous login
+  is put back, and a Keychain that can't be read (locked, over SSH) stops the
+  switch instead of passing for an empty one.
 - **`current`** shows which login is live and whether it matches a saved
   profile.
 
@@ -220,7 +229,9 @@ itself "just works" while it's the only copy. tg avoids that by capturing
 eagerly: whenever it looks at a provider (hub, `status`, `switch`, `auth`,
 `sync`), it matches the live login to a saved profile **by identity** (user +
 org/workspace) and copies newer tokens into it. That includes logins you
-switched to outside tg.
+switched to outside tg. A switch also takes the locks Claude Code holds while it
+refreshes, so a refresh in progress finishes first and its result is saved; if
+it takes too long, tg changes nothing and asks you to try again.
 
 Some expiry is real and nothing local can prevent it: Claude logins carry a
 hard deadline (`refreshTokenExpiresAt`, about 30 days after you sign in) that
@@ -257,8 +268,9 @@ It never calls a token endpoint itself — the official CLIs keep refreshing the
 own sessions, the keeper only watches their files/Keychain and copies what they
 write. It waits for a slot to read the same twice before capturing, so a CLI
 halfway through a login (new tokens, old identity) is never filed under the
-wrong profile. When it isn't running, `tg switch` and the hub remind you once a
-day.
+wrong profile. It sleeps between checks, and a check that finds nothing new
+writes nothing to the vault. When it isn't running, `tg switch` and the hub
+remind you once a day.
 
 ### Account homes (no copies at all)
 
@@ -307,44 +319,36 @@ starter):
 
 The listed `files` (relative to `dir`; the first one means "signed in") are
 captured and restored together. `fields` point into them (dot paths; `jwt` reads
-a claim from a token; `unit` is `ms`, `s` or `iso`) and power labels, identity
-matching and auth status. Add `"dirEnv"` — the CLI's config-dir env var — to
-unlock account homes and `tg run`, plus `"shared"` for what homes should link.
+a claim from a token; `unit` is `ms`, `s` or `iso`, which is read as UTC when it
+has no offset) and power labels, identity matching and auth status. Add
+`"dirEnv"` — the CLI's config-dir env var — to unlock account homes and
+`tg run`, plus `"shared"` for what homes should link.
 Broken definitions are reported (`tg providers`) and skipped; built-ins keep
 working.
 
-Nothing ever calls a remote API. Labels and plan names shown for Codex are
-parsed locally from the (unverified) `id_token` purely for display.
+Only `tg update` goes online, to ask npm for the latest version. Labels and plan
+names shown for Codex are parsed locally from the (unverified) `id_token` purely
+for display.
 
 > ⚠️ **Security:** saved accounts and exports contain real OAuth tokens. The
 > vault is created with `0600` permissions; treat exports as secrets.
 
 ---
 
-## Run from source (Bun)
+## Run from source
 
 ```bash
-bun install
-bun run dev -- --help     # run the CLI in dev
-bun run build             # produce dist/
-bun test                  # run the test suite
+cargo run -- --help       # run the CLI in dev
+cargo build --release     # produce target/release/tg
+cargo test                # unit tests
+
+bun install               # the e2e suite is written in TypeScript
+bun run test              # unit + e2e
+bun run check             # formatting, clippy, types
 ```
 
-## Use as a library
-
-The CLI is built on a small, typed core you can drive directly:
-
-```ts
-import { getProvider, Store, swapLive } from "toguru-cli";
-
-const store = await Store.load();
-// Captures the outgoing session, writes "work" live and marks it active — atomically.
-await swapLive(getProvider("claude"), store, "work");
-```
-
-Exports: `Store`, `swapLive`, `reconcile`, `placeLogin` (with your own
-`Prompter`), `classifyAuth`, `allProviders`, `getProvider`, `findProvider`,
-`providerIds`, `ToguruError`, `createProgram`, plus all related types.
+For scripts, use the `--json` output of `list`, `status`, `providers` and
+`keeper status`.
 
 ---
 
@@ -352,15 +356,18 @@ Exports: `Store`, `swapLive`, `reconcile`, `placeLogin` (with your own
 
 ```
 src/
-  cli.ts            # executable entrypoint (#!/usr/bin/env node)
-  program.ts        # wires commander commands together
-  index.ts          # public library surface
-  commands/         # one file per command (+ interactive hub, shared prompts)
-  providers/        # provider seam: claude, codex, declared (file-set) adapters, registry
-  core/             # vault (Store + lock), reconcile/swapLive, placement, homes, keeper, auth status, paths
-  ui/               # theme (colours, glyphs, banner), row formatting, prompts (+ terminal Prompter)
-  utils/            # fs, jwt, logger, errors, strings, process helpers
-tests/              # bun:test unit tests; tests/e2e drives the real CLI against fake claude/codex/security
+  main.rs           # entry point
+  cli.rs            # the commands that exist, argument parsing, help
+  commands/         # what each command does, and the interactive hub
+  provider/         # claude, codex and declared (file-set) providers, registry
+  store.rs lock.rs  # the vault and its lock
+  live.rs           # matching, capturing and swapping live logins
+  placement.rs      # which profile a login is saved under
+  homes.rs          # account homes
+  keeper.rs         # the background watcher
+  ui/               # colours and glyphs, account rows, prompts
+tests/e2e/          # drives the real binary against fake claude/codex/security
+npm/                # builds the npm packages (one per platform, plus toguru-cli)
 ```
 
 ## License
